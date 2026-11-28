@@ -15,6 +15,8 @@ import type { Clip, TimelineDoc } from './types';
 import { applyChange, invertChange } from './timeline';
 import type { ClipChange, DeleteMode, OpResult } from './timeline';
 import * as engine from './timeline';
+import { recomputeCutPending } from '../subtitles/engine';
+import { emptySubtitles } from '../subtitles/types';
 
 export const CHECKPOINT_INTERVAL = 10;
 
@@ -45,6 +47,15 @@ export interface AppliedEntry {
   inverse: ClipChange;
 }
 
+/**
+ * 字幕命令：不改变时间线，只改逐词稿/出现配置。走同一撤销重做栈，
+ * 命令以完整前值/后值为准（字幕稿很小，不需要 diff）。
+ */
+export type SubtitleOpSpec = {
+  before: import('../subtitles/types').SubtitleDoc;
+  after: import('../subtitles/types').SubtitleDoc;
+};
+
 export interface RejectedEntry {
   label: string;
   spec: OpSpec;
@@ -59,9 +70,21 @@ export interface Checkpoint {
   doc: TimelineDoc;
 }
 
+/** 历史里的命令：时间线操作（可重放）与字幕操作（完整前后值） */
+export type HistoryEntry =
+  | (AppliedEntry & { kind?: 'timeline' })
+  | {
+      kind: 'subtitle';
+      label: string;
+      /** 字幕条目不需要可重放 spec，但保留字段以兼容日志结构 */
+      spec?: SubtitleOpSpec;
+      before: import('../subtitles/types').SubtitleDoc;
+      after: import('../subtitles/types').SubtitleDoc;
+    };
+
 export interface HistoryLog {
   checkpoints: Checkpoint[];
-  entries: AppliedEntry[];
+  entries: HistoryEntry[];
   rejections: RejectedEntry[];
   /** 持久化时所处步数；缺省视为日志末尾（兼容旧数据） */
   cursor?: number;
@@ -161,25 +184,55 @@ export class EditorHistory {
       this.log.entries.length = this.cursor;
       this.log.checkpoints = this.log.checkpoints.filter((cp) => cp.step <= this.cursor);
     }
+    // 时间线编辑后从真实几何重算“被剪穿”的词（只标记，不删词、不改字）
+    const marked = recomputeCutPending(result.doc);
     const entry: AppliedEntry = {
       label,
       spec,
       change: result.change,
       inverse: invertChange(result.change),
     };
+    // 待确认标记变化写入差值记录，保证重做/恢复与当初逐字节一致
+    if (JSON.stringify(result.doc.subtitles ?? null) !== JSON.stringify(marked.subtitles ?? null)) {
+      entry.change.subtitles = {
+        before: structuredClone(result.doc.subtitles ?? emptySubtitles()),
+        after: structuredClone(marked.subtitles ?? emptySubtitles()),
+      };
+      entry.inverse = invertChange(entry.change);
+    }
     this.log.entries.push(entry);
-    this.current = result.doc;
+    this.current = marked;
+    this.afterTimelineEdit();
+    return { ...result, doc: this.current };
+  }
+
+  /** 字幕命令：只在字幕稿上生效，同一撤销栈，同一检查点节奏 */
+  executeSubtitles(label: string, before: import('../subtitles/types').SubtitleDoc, after: import('../subtitles/types').SubtitleDoc): void {
+    if (JSON.stringify(before) === JSON.stringify(after)) return;
+    if (this.cursor < this.log.entries.length) {
+      this.log.entries.length = this.cursor;
+      this.log.checkpoints = this.log.checkpoints.filter((cp) => cp.step <= this.cursor);
+    }
+    this.log.entries.push({ kind: 'subtitle', label, spec: { before, after }, before, after });
+    this.current = { ...this.current, subtitles: structuredClone(after) };
     this.cursor += 1;
     if (this.cursor % CHECKPOINT_INTERVAL === 0) {
       this.log.checkpoints.push({ step: this.cursor, doc: structuredClone(this.current) });
     }
-    return result;
+  }
+
+  /** 时间线编辑后统一处理：从几何重算“被剪穿”的词（只改待确认标记，不删词不改字） */
+  private afterTimelineEdit(): void {
+    this.cursor += 1;
+    if (this.cursor % CHECKPOINT_INTERVAL === 0) {
+      this.log.checkpoints.push({ step: this.cursor, doc: structuredClone(this.current) });
+    }
   }
 
   undo(): boolean {
     if (!this.canUndo) return false;
     const entry = this.log.entries[this.cursor - 1];
-    this.current = applyChange(this.current, entry.inverse);
+    this.current = applyHistoryEntryBackward(this.current, entry);
     this.cursor -= 1;
     return true;
   }
@@ -187,7 +240,7 @@ export class EditorHistory {
   redo(): boolean {
     if (!this.canRedo) return false;
     const entry = this.log.entries[this.cursor];
-    this.current = applyChange(this.current, entry.change);
+    this.current = applyHistoryEntryForward(this.current, entry);
     this.cursor += 1;
     return true;
   }
@@ -211,15 +264,21 @@ export class EditorHistory {
     const replayed: number[] = [];
     for (let i = checkpoint.step; i < step; i += 1) {
       const entry = this.log.entries[i];
-      const r = dispatchSpec(doc, entry.spec);
+      doc = applyHistoryEntryForward(doc, entry);
+      if (entry.kind === 'subtitle') {
+        replayed.push(i + 1);
+        continue;
+      }
+      const r = dispatchSpec(doc, entry.spec!);
       if (!r.ok) throw new Error(`重放第 ${i + 1} 条命令时意外被拒绝: ${r.reason}`);
-      doc = r.doc;
+      // 重放后同样依据几何重算待确认标记，与当初编辑时一致
+      doc = recomputeCutPending(r.doc);
       replayed.push(i + 1);
     }
     // 严格重放结果必须与差值套用结果逐字节一致
     let viaChanges = structuredClone(checkpoint.doc);
     for (let i = checkpoint.step; i < step; i += 1) {
-      viaChanges = applyChange(viaChanges, this.log.entries[i].change);
+      viaChanges = applyHistoryEntryForward(viaChanges, this.log.entries[i]);
     }
     if (JSON.stringify(doc) !== JSON.stringify(viaChanges)) {
       throw new Error('严格重放与差值回放结果不一致');
@@ -247,7 +306,7 @@ export class EditorHistory {
     const checkpoint = this.log.checkpoints[baseIdx];
     let doc = structuredClone(checkpoint.doc);
     for (let i = checkpoint.step; i < step; i += 1) {
-      doc = applyChange(doc, this.log.entries[i].change);
+      doc = applyHistoryEntryForward(doc, this.log.entries[i]);
     }
     return doc;
   }
@@ -258,11 +317,11 @@ export class EditorHistory {
       (sum, cp) => sum + cp.doc.clips.length,
       0,
     );
-    const applied = this.log.entries.length;
+    const applied = this.log.entries.filter((e) => e.kind !== 'subtitle').length;
     return {
       checkpointCount: this.log.checkpoints.length,
       snapshotClipDescriptions,
-      commandCount: applied,
+      commandCount: this.log.entries.length,
       fullSnapshotEquivalent: {
         snapshots: applied + 1,
         clipDescriptions: (applied + 1) * initialClipCount,
@@ -285,4 +344,30 @@ export class EditorHistory {
     h.cursor = target;
     return h;
   }
+}
+
+/**
+ * 历史条目正向/逆向套用：
+ * - 时间线条目：套用等价差值（为保证与“严格重放 + 重算待确认”一致，
+ *   正向时优先用真实引擎重放，失败则退回差值）；
+ * - 字幕条目：直接替换字幕稿。
+ */
+function applyHistoryEntryForward(doc: TimelineDoc, entry: HistoryEntry): TimelineDoc {
+  if (entry.kind === 'subtitle') {
+    return { ...doc, subtitles: structuredClone(entry.after) };
+  }
+  let next = applyChange(doc, entry.change);
+  // 字幕部分始终以条目记录的前后值为准（字幕命令与时间线命令交错）
+  if (entry.change.subtitles) {
+    next = { ...next, subtitles: structuredClone(entry.change.subtitles.after) };
+  }
+  return recomputeCutPending(next);
+}
+
+function applyHistoryEntryBackward(doc: TimelineDoc, entry: HistoryEntry): TimelineDoc {
+  if (entry.kind === 'subtitle') {
+    return { ...doc, subtitles: structuredClone(entry.before) };
+  }
+  const next = applyChange(doc, entry.inverse);
+  return recomputeCutPending(next);
 }

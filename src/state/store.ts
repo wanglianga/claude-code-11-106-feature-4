@@ -12,6 +12,7 @@ import {
   Clip,
   Material,
   MaterialMeta,
+  SAMPLE_RATE,
   TimelineDoc,
   Track,
   makeId,
@@ -57,6 +58,36 @@ import {
 import { TaskToken, buildExportSnapshot, renderProgram } from '../audio/render';
 import { encodeWav16 } from '../audio/wav';
 import { PlaybackEngine } from '../audio/playback';
+import {
+  emptySubtitles,
+  type SubtitleDoc,
+  type SubtitleAppearance,
+  type GroupMode,
+  type TranscriptWord,
+} from '../subtitles/types';
+import {
+  activeBlockAt,
+  buildSubtitlePlan,
+  recomputeCutPending,
+  buildVtt,
+  compareModes as compareSubtitleModes,
+  mergeBlocks,
+  moveBoundary,
+  acceptCut,
+  splitBlockAtWord,
+  splitWord,
+  updateWord,
+  deleteWord,
+  restoreWord,
+  clearManualBreaks,
+  boundarySnapCandidates,
+  type ModeComparison,
+  type SubtitlePlan,
+  type SubtitleBlock,
+  type SubtitleMutation,
+  type WordBound,
+} from '../subtitles/engine';
+import { generateVoice } from '../audio/generator';
 
 export interface ExportOutcome {
   blob: Blob;
@@ -102,6 +133,12 @@ export interface StoreSnapshot {
   selectedClipId: string | null;
   lastMessage: string | null;
   saving: boolean;
+  /** 当前字幕计划（由时间线 + 逐词稿派生） */
+  subtitlePlan: SubtitlePlan;
+  /** 字幕页选中 / 试听的块 */
+  subtitleSelectedBlockId: string | null;
+  /** 逐词稿版本号：便于界面判断是否需要重算 */
+  subtitleVersion: number;
 }
 
 const AUTOSAVE_DELAY = 800;
@@ -120,12 +157,17 @@ export class WorkbenchStore {
   private playing = false;
   private selectedClipId: string | null = null;
   private lastMessage: string | null = null;
+  private subtitleSelectedBlockId: string | null = null;
+  private subtitleVersion = 0;
+  private subtitlePlanCache: SubtitlePlan | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<() => void>();
   private cachedSnapshot: StoreSnapshot | null = null;
   private waveformCache = new Map<string, Float32Array>();
   /** 在途异步任务令牌：结构变更时全部取消，旧任务回写即作废 */
   private activeTokens = new Set<TaskToken>();
+  /** 演示录音素材 id（relaunch 后由素材名找回） */
+  private demoMaterialId: string | null = null;
   /** 测试/验证记录：最近一次 seek 的恢复步骤 */
   lastRestoreSteps: { checkpointStep: number; replayed: number[] } | null = null;
 
@@ -173,6 +215,9 @@ export class WorkbenchStore {
       selectedClipId: this.selectedClipId,
       lastMessage: this.lastMessage,
       saving: this.saving,
+      subtitlePlan: this.planSubtitles(),
+      subtitleSelectedBlockId: this.subtitleSelectedBlockId,
+      subtitleVersion: this.subtitleVersion,
     };
     return this.cachedSnapshot;
   }
@@ -235,6 +280,8 @@ export class WorkbenchStore {
     this.selectedClipId = null;
     this.waveformCache.clear();
     this.reconcileMaterials();
+    this.subtitlePlanCache = null;
+    this.subtitleSelectedBlockId = null;
     this.emit();
   }
 
@@ -251,6 +298,8 @@ export class WorkbenchStore {
     this.headSample = 0;
     this.selectedClipId = null;
     this.waveformCache.clear();
+    this.subtitlePlanCache = null;
+    this.subtitleSelectedBlockId = null;
     this.emit();
   }
 
@@ -328,6 +377,7 @@ export class WorkbenchStore {
       return result;
     }
     this.reconcileMaterials();
+    this.invalidateSubtitleCache();
     this.bumpGeneration();
     this.dirty = true;
     this.scheduleSave();
@@ -384,6 +434,7 @@ export class WorkbenchStore {
     if (!h.canUndo) return;
     h.undo();
     this.reconcileMaterials();
+    this.invalidateSubtitleCache();
     this.bumpGeneration();
     this.dirty = true;
     this.scheduleSave();
@@ -395,6 +446,7 @@ export class WorkbenchStore {
     if (!h.canRedo) return;
     h.redo();
     this.reconcileMaterials();
+    this.invalidateSubtitleCache();
     this.bumpGeneration();
     this.dirty = true;
     this.scheduleSave();
@@ -407,6 +459,7 @@ export class WorkbenchStore {
     const detail = h.seekTo(step);
     this.lastRestoreSteps = { checkpointStep: detail.checkpointStep, replayed: detail.replayed };
     this.reconcileMaterials();
+    this.invalidateSubtitleCache();
     this.bumpGeneration();
     this.dirty = true;
     this.scheduleSave();
@@ -425,6 +478,361 @@ export class WorkbenchStore {
     const h = this.history;
     if (!h) return { cursor: 0, total: 0, canUndo: false, canRedo: false };
     return { cursor: h.cursorStep, total: h.appliedCount, canUndo: h.canUndo, canRedo: h.canRedo };
+  }
+
+  // ---------- 字幕 ----------
+
+  /** 当前字幕稿（缺省补空结构，永不写回时间线以外的位置） */
+  get subtitles(): SubtitleDoc {
+    if (!this.history) return emptySubtitles();
+    return this.history.doc.subtitles ?? emptySubtitles();
+  }
+
+  /** 计划缓存：只有时间线或字幕稿变化才重算（读快照时高频调用） */
+  private planSubtitles(): SubtitlePlan {
+    if (!this.history) {
+      return { appearances: [], blocks: [] };
+    }
+    if (!this.subtitlePlanCache) {
+      this.subtitlePlanCache = buildSubtitlePlan(this.history.doc, this.subtitles);
+    }
+    return this.subtitlePlanCache;
+  }
+
+  /** 字幕变更统一入口：同样走历史、自动保存与代次作废 */
+  private applySubtitleMutation(label: string, m: SubtitleMutation): SubtitleMutation {
+    if (!m.ok) {
+      this.lastMessage = `已拒绝：${m.reason}`;
+      this.emit();
+      return m;
+    }
+    const h = this.ensureHistory();
+    const before = this.subtitles;
+    // 字幕变更后立刻按真实几何重算待确认标记（只标记，不删词不改字）：
+    // 例如编辑把词的源区间校准到可见范围后，自动移出待确认。
+    const after: SubtitleDoc =
+      recomputeCutPending({ ...h.doc, subtitles: { ...m.subtitles } }).subtitles ?? m.subtitles;
+    h.executeSubtitles(label, before, after);
+    this.subtitleVersion += 1;
+    this.subtitlePlanCache = null;
+    this.bumpGeneration();
+    this.dirty = true;
+    this.scheduleSave();
+    this.lastMessage = m.message ?? null;
+    this.emit();
+    return m;
+  }
+
+  /** 登记一个新出现（例如把同一素材再次插入时间线后） */
+  addAppearance(appearance: SubtitleAppearance): SubtitleMutation {
+    const subs = this.subtitles;
+    if (subs.appearances.some((a) => a.lineage === appearance.lineage)) {
+      return { ok: false, reason: '该出现已登记' };
+    }
+    return this.applySubtitleMutation('登记字幕出现', {
+      ok: true,
+      subtitles: { ...subs, appearances: [...subs.appearances, appearance] },
+    });
+  }
+
+  setAppearanceEnabled(lineage: string, enabled: boolean): SubtitleMutation {
+    const subs = this.subtitles;
+    if (!subs.appearances.some((a) => a.lineage === lineage)) return { ok: false, reason: '该出现不存在' };
+    return this.applySubtitleMutation(enabled ? '启用字幕出现' : '停用字幕出现', {
+      ok: true,
+      subtitles: {
+        ...subs,
+        appearances: subs.appearances.map((a) => (a.lineage === lineage ? { ...a, enabled } : a)),
+      },
+    });
+  }
+
+  setAppearanceMode(lineage: string, mode: GroupMode): SubtitleMutation {
+    const subs = this.subtitles;
+    return this.applySubtitleMutation(mode === 'balanced' ? '切换均衡分组' : '切换顺装分组', {
+      ok: true,
+      subtitles: {
+        ...subs,
+        appearances: subs.appearances.map((a) => (a.lineage === lineage ? { ...a, mode } : a)),
+      },
+    });
+  }
+
+  compareModes(lineage: string): ModeComparison | null {
+    if (!this.history) return null;
+    return compareSubtitleModes(this.history.doc, this.subtitles, lineage);
+  }
+
+  mergeSubtitleBlocks(lineage: string, index: number): SubtitleMutation {
+    return this.applySubtitleMutation('合并字幕块', mergeBlocks(this.history!.doc, this.subtitles, lineage, index));
+  }
+
+  splitSubtitleBlock(lineage: string, index: number, wordId: string): SubtitleMutation {
+    return this.applySubtitleMutation(
+      '拆分字幕块',
+      splitBlockAtWord(this.history!.doc, this.subtitles, lineage, index, wordId),
+    );
+  }
+
+  moveSubtitleBoundary(lineage: string, index: number, wordId: string): SubtitleMutation {
+    return this.applySubtitleMutation(
+      '拖动字幕边界',
+      moveBoundary(this.history!.doc, this.subtitles, lineage, index, wordId),
+    );
+  }
+
+  acceptCutSegment(lineage: string, wordId: string): SubtitleMutation {
+    if (!this.history) return { ok: false, reason: '没有打开的工程' };
+    return this.applySubtitleMutation('人工接受剪切残段', acceptCut(this.history.doc, this.subtitles, lineage, wordId));
+  }
+
+  clearSubtitleBreaks(lineage: string): SubtitleMutation {
+    return this.applySubtitleMutation('恢复自动分组', {
+      ok: true,
+      subtitles: clearManualBreaks(this.subtitles, lineage),
+      message: '已清除该出现的人工边界，交回顺装/均衡自动分组',
+    });
+  }
+
+  boundaryCandidates(lineage: string, index: number): WordBound[] {
+    if (!this.history) return [];
+    return boundarySnapCandidates(this.history.doc, this.subtitles, lineage, index);
+  }
+
+  updateSubtitleWord(
+    wordId: string,
+    patch: Partial<Pick<TranscriptWord, 'text' | 'review' | 'sourceStart' | 'sourceEnd' | 'note'>>,
+  ): SubtitleMutation {
+    return this.applySubtitleMutation('校对字幕词', updateWord(this.subtitles, wordId, patch));
+  }
+
+  splitSubtitleWord(
+    wordId: string,
+    atSource: number,
+    leftText: string,
+    rightText: string,
+  ): SubtitleMutation {
+    return this.applySubtitleMutation(
+      '人工拆词',
+      splitWord(this.subtitles, wordId, atSource, leftText, rightText, [makeId('word'), makeId('word')]),
+    );
+  }
+
+  deleteSubtitleWord(wordId: string): SubtitleMutation {
+    return this.applySubtitleMutation('删词', deleteWord(this.subtitles, wordId));
+  }
+
+  restoreSubtitleWord(wordId: string): SubtitleMutation {
+    return this.applySubtitleMutation('恢复删词', restoreWord(this.subtitles, wordId));
+  }
+
+  selectSubtitleBlock(blockId: string | null): void {
+    this.subtitleSelectedBlockId = blockId;
+    this.emit();
+  }
+
+  activeSubtitleBlock(): SubtitleBlock | null {
+    return activeBlockAt(this.planSubtitles(), this.headSample);
+  }
+
+  /** 当前播放位置的字幕文字（界面“节目画面”预览） */
+  currentSubtitleText(): string {
+    const block = activeBlockAt(this.planSubtitles(), this.headSample);
+    return block ? block.text : '';
+  }
+
+  /** 逐块试听：从块首播放到块尾，不改变文档 */
+  auditionSubtitleBlock(blockId: string): void {
+    if (!this.history) return;
+    const plan = this.planSubtitles();
+    const block = plan.blocks.find((b) => b.id === blockId);
+    if (!block) {
+      this.lastMessage = '字幕块不存在';
+      this.emit();
+      return;
+    }
+    const length = programLength(this.history.doc);
+    const from = Math.max(0, Math.min(block.start, length));
+    if (block.end <= from || length === 0) {
+      this.lastMessage = '该块对应的声音已不在当前时间线上';
+      this.emit();
+      return;
+    }
+    this.playback.stop();
+    (this.playback as PlaybackEngine).play(this.history.doc, this.pcmOf, from, Math.min(block.end, length));
+    this.playing = true;
+    this.headSample = from;
+    this.emit();
+  }
+
+  /**
+   * 字幕导出：返回 WebVTT 文本；任何不合规（超码点、时长越界、零长度、量化后重叠）
+   * 都拒绝导出并列出原因，绝不悄悄修正。
+   */
+  exportSubtitleVtt(): { ok: true; vtt: string; cueCount: number } | { ok: false; errors: string[] } {
+    if (!this.history) return { ok: false, errors: ['没有打开的工程'] };
+    const plan = this.planSubtitles();
+    const result = buildVtt(plan);
+    if (!result.ok) return { ok: false, errors: result.errors };
+    return { ok: true, vtt: result.vtt, cueCount: result.cues.length };
+  }
+
+  // ---------- 题给演示：虚构词 + 源区间 + 人工确认状态 ----------
+
+  /** 找到题给演示录音（4s、四词）的素材与出现 */
+  private findDemo(): { material: MaterialMeta; appearance: SubtitleAppearance } | null {
+    if (!this.history) return null;
+    const doc = this.history.doc;
+    const material = doc.materials.find((m) => m.id === this.demoMaterialId) ??
+      doc.materials.find((m) => m.name.startsWith('字幕演示录音'));
+    if (!material) return null;
+    const appearance = this.subtitles.appearances.find((a) => a.materialId === material.id);
+    if (!appearance) return null;
+    return { material, appearance };
+  }
+
+  /**
+   * 一键铺题给演示（虚构词，不接语音识别）：
+   * 生成 4s 口播替代音作为“录音”，四个词各 4 字各 1 秒，人工确认状态默认为已确认；
+   * 建立一次出现并默认启用顺装分组。
+   */
+  async createSubtitleDemo(): Promise<SubtitleMutation> {
+    if (!this.history) return { ok: false, reason: '请先新建或打开工程' };
+    // 重复点击不重复铺素材：若已有演示录音，仅补齐词与出现配置
+    const existing = this.findDemo();
+    if (existing) {
+      const words: TranscriptWord[] = ['今天开场', '我们聊聊', '声音剪辑', '实作方法'].map((text, i) => ({
+        id: makeId('word'),
+        materialId: existing.material.id,
+        text,
+        sourceStart: i * SAMPLE_RATE,
+        sourceEnd: (i + 1) * SAMPLE_RATE,
+        review: 'confirmed',
+      }));
+      const subs: SubtitleDoc = {
+        ...this.subtitles,
+        words,
+        appearances: [
+          ...this.subtitles.appearances.map((a) =>
+            a.lineage === existing.appearance.lineage ? { ...a, enabled: true } : a,
+          ),
+        ],
+      };
+      this.ensureHistory().executeSubtitles('重铺演示字幕词', this.subtitles, subs);
+      this.invalidateSubtitleCache();
+      this.bumpGeneration();
+      this.dirty = true;
+      this.scheduleSave();
+      this.emit();
+      return { ok: true, subtitles: subs, message: '已重铺演示字幕（虚构词，人工确认）' };
+    }
+    const material = generateVoice(4);
+    material.name = '字幕演示录音 4s';
+    this.demoMaterialId = material.id;
+    await this.addMaterial(material);
+    let doc = this.ensureHistory().doc;
+    if (doc.tracks.length === 0) {
+      const t = this.addTrack('演示轨', '#4f8cff');
+      if (!t.ok) return { ok: false, reason: t.reason };
+      doc = this.ensureHistory().doc;
+    }
+    const trackId = doc.tracks[0].id;
+    const start = programLength(doc);
+    const spec = {
+      trackId, materialId: material.id, sourceStart: 0, sourceEnd: 4 * SAMPLE_RATE, start, gain: 1,
+    };
+    const clip = createClip(doc, spec);
+    if (!clip.ok) return { ok: false, reason: clip.reason };
+    this.ensureHistory().execute('布置演示片段', { type: 'create', spec });
+    const placed = this.ensureHistory().doc;
+    const newClip = placed.clips.find((c) => c.materialId === material.id)!;
+    const lineage = newClip.lineage ?? newClip.id;
+    const words: TranscriptWord[] = ['今天开场', '我们聊聊', '声音剪辑', '实作方法'].map((text, i) => ({
+      id: makeId('word'),
+      materialId: material.id,
+      text,
+      sourceStart: i * SAMPLE_RATE,
+      sourceEnd: (i + 1) * SAMPLE_RATE,
+      review: 'confirmed',
+    }));
+    const subs: SubtitleDoc = {
+      words,
+      appearances: [
+        ...this.subtitles.appearances.filter((a) => a.lineage !== lineage),
+        { lineage, materialId: material.id, enabled: true, mode: 'sequential', breaks: null },
+      ],
+      cutPending: undefined,
+    };
+    const h = this.ensureHistory();
+    h.executeSubtitles('铺设演示字幕词', this.subtitles, subs);
+    this.invalidateSubtitleCache();
+    this.bumpGeneration();
+    this.dirty = true;
+    this.scheduleSave();
+    this.emit();
+    return { ok: true, subtitles: subs, message: '已布置题给演示：四词各 4 字 1 秒，默认顺装 3+1' };
+  }
+
+  /** 演示：把演示片段整体前移 1 秒（字幕位置随之换算） */
+  moveDemoSegmentForward(): OpResult {
+    const demo = this.findDemo();
+    if (!demo || !this.history) return { ok: false, reason: '请先“布置题给演示”' };
+    const clips = this.history.doc.clips.filter((c) => (c.lineage ?? c.id) === demo.appearance.lineage);
+    const clip = clips.sort((a, b) => a.start - b.start)[0];
+    if (!clip) return { ok: false, reason: '演示片段已不在时间线上' };
+    return this.moveClip(clip.id, clip.start + SAMPLE_RATE);
+  }
+
+  /** 演示：同一录音再插入一次（新出现、默认不启用字幕，可单独开启） */
+  duplicateDemoReference(): OpResult {
+    const demo = this.findDemo();
+    if (!demo || !this.history) return { ok: false, reason: '请先“布置题给演示”' };
+    const material = demo.material;
+    const doc = this.history.doc;
+    const trackId = doc.tracks[0]?.id;
+    if (!trackId) return { ok: false, reason: '没有轨道' };
+    const start = programLength(doc) + SAMPLE_RATE;
+    const r = createClip(doc, {
+      trackId,
+      materialId: material.id,
+      sourceStart: 0,
+      sourceEnd: 4 * SAMPLE_RATE,
+      start,
+      gain: 1,
+    });
+    if (!r.ok) return r;
+    this.ensureHistory().execute('重复引用演示录音', { type: 'create', spec: {
+      trackId, materialId: material.id, sourceStart: 0, sourceEnd: 4 * SAMPLE_RATE, start, gain: 1,
+    } });
+    // 以真实落库后的片段为准取 lineage（引擎会在创建时分配稳定出现身份）
+    const clip = this.ensureHistory().doc.clips.find((c) => c.materialId === material.id && c.start === start)!;
+    const lineage = clip.lineage ?? clip.id;
+    const subs = this.subtitles;
+    this.ensureHistory().executeSubtitles('新增演示出现', subs, {
+      ...subs,
+      appearances: [
+        ...subs.appearances,
+        { lineage, materialId: material.id, enabled: false, mode: 'sequential', breaks: null },
+      ],
+    });
+    this.invalidateSubtitleCache();
+    this.bumpGeneration();
+    this.dirty = true;
+    this.scheduleSave();
+    this.emit();
+    return { ok: true, doc: this.ensureHistory().doc, change: r.change };
+  }
+
+  /** 演示用：立即保存（便于随后在两个标签之间核对冲突） */
+  async saveNow(): Promise<void> {
+    this.dirty = true;
+    await this.flushSave();
+  }
+
+  /** 时间线编辑后清理缓存（切换/撤销后调用） */
+  private invalidateSubtitleCache(): void {
+    this.subtitlePlanCache = null;
+    this.subtitleVersion += 1;
   }
 
   // ---------- 播放头 ----------

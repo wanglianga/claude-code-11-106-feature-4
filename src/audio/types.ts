@@ -40,6 +40,17 @@ export interface Clip {
   sourceEnd: number;
   start: number;
   gain: number;
+  /**
+   * 稳定“出现身份”：拆分/裁切/删除切口产生的新片段都继承同一 lineage，
+   * 字幕据此判断自己挂在时间线上的哪一次出现；不同次插入同一素材则 lineage 不同。
+   * 旧数据缺省时回退为片段自身 id（见 clipLineage）。
+   */
+  lineage?: string;
+}
+
+/** 片段所属的稳定出现身份（兼容旧数据：没有 lineage 时以 id 代替） */
+export function clipLineage(clip: Clip): string {
+  return clip.lineage ?? clip.id;
 }
 
 export interface Track {
@@ -57,6 +68,8 @@ export interface TimelineDoc {
   clips: Clip[];
   materials: MaterialMeta[];
   programName: string;
+  /** 字幕稿与出现配置；与时间线同文档持久化，撤销/冲突随工程走 */
+  subtitles?: import('../subtitles/types').SubtitleDoc;
 }
 
 /** 整数样本转秒，仅用于界面阅读 */

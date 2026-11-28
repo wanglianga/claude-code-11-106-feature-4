@@ -10,6 +10,7 @@ import { Toolbar } from './ui/Toolbar';
 import { MaterialsPanel } from './ui/MaterialsPanel';
 import { TimelineView } from './ui/TimelineView';
 import { Inspector } from './ui/Inspector';
+import { SubtitlesPage } from './ui/SubtitlesPage';
 
 export function App(): JSX.Element {
   const playbackRef = useRef<PlaybackEngine | null>(null);
@@ -20,6 +21,7 @@ export function App(): JSX.Element {
   const snap = useStore(store);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportInfo, setExportInfo] = useState<string | null>(null);
+  const [page, setPage] = useState<'timeline' | 'subtitles'>('timeline');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -88,9 +90,22 @@ export function App(): JSX.Element {
     }
   };
 
+  if (page === 'subtitles') {
+    return (
+      <div className="app-shell editor">
+        <SubtitlesPage store={store} onBack={() => setPage('timeline')} />
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell editor">
-      <Toolbar store={store} onExport={doExport} onImportClick={() => fileInputRef.current?.click()} />
+      <Toolbar
+        store={store}
+        onExport={doExport}
+        onImportClick={() => fileInputRef.current?.click()}
+        onOpenSubtitles={() => setPage('subtitles')}
+      />
       <input
         ref={fileInputRef}
         type="file"

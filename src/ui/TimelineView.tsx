@@ -6,6 +6,7 @@ import { SAMPLE_RATE, clipLength, clipProgramRange, formatSeconds } from '../aud
 const TRACK_HEIGHT = 84;
 const RULER_HEIGHT = 34;
 const LABEL_WIDTH = 150;
+const SUB_LANE_HEIGHT = 52;
 
 const PALETTE = ['#4f8cff', '#35b779', '#f58518', '#b07cc6', '#e45756', '#54a24b'];
 
@@ -106,6 +107,9 @@ export function TimelineView({ store }: { store: WorkbenchStore }): JSX.Element 
   return (
     <section className="panel timeline-panel">
       <div className="timeline-toolbar">
+        <span className="badge subtitle-overlay">
+          字幕：{store.currentSubtitleText().replace(/\n/g, ' / ') || '（无）'}
+        </span>
         <button
           onClick={() => {
             const r = store.addTrack(`轨道 ${snap.doc.tracks.length + 1}`, PALETTE[snap.doc.tracks.length % PALETTE.length]);
@@ -239,10 +243,44 @@ export function TimelineView({ store }: { store: WorkbenchStore }): JSX.Element 
             <p className="hint empty-hint">还没有轨道。点击上方“新建轨道”，再从左侧素材库添加片段。</p>
           )}
 
+          {/* 字幕轨：块的节目位置与时间线同一坐标，便于核对对齐 */}
+          {snap.subtitlePlan.blocks.length > 0 && (
+            <div className="track-row" style={{ height: SUB_LANE_HEIGHT }}>
+              <div className="track-label" style={{ width: LABEL_WIDTH }}>
+                <span className="track-dot" style={{ background: '#ffd479' }} />
+                <span>字幕轨</span>
+              </div>
+              <div className="track-lane" style={{ left: LABEL_WIDTH, width: contentWidth - LABEL_WIDTH, height: SUB_LANE_HEIGHT }}>
+                {snap.subtitlePlan.blocks.map((b) => (
+                  <div
+                    key={b.id}
+                    className={`subs-lane-block ${b.conflicts.length ? 'has-conflict' : ''}`}
+                    style={{
+                      left: b.start * pxPerSample,
+                      width: Math.max(3, (b.end - b.start) * pxPerSample),
+                      top: 8,
+                      bottom: 8,
+                    }}
+                    title={`${b.text}\n${b.codepoints} 字 / ${((b.end - b.start) / SAMPLE_RATE).toFixed(3)}s`}
+                    onClick={() => {
+                      store.setHead(b.start);
+                      if (b.conflicts.length) alert(b.conflicts.join('\n'));
+                    }}
+                  >
+                    {b.text.replace(/\n/g, ' / ')}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* 播放头 */}
           <div
             className="playhead"
-            style={{ left: LABEL_WIDTH + snap.headSample * pxPerSample, height: RULER_HEIGHT + snap.doc.tracks.length * TRACK_HEIGHT }}
+            style={{
+              left: LABEL_WIDTH + snap.headSample * pxPerSample,
+              height: RULER_HEIGHT + snap.doc.tracks.length * TRACK_HEIGHT + (snap.subtitlePlan.blocks.length > 0 ? SUB_LANE_HEIGHT : 0),
+            }}
           />
         </div>
       </div>

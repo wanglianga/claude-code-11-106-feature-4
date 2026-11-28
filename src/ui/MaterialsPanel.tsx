@@ -74,7 +74,22 @@ export function MaterialsPanel({
       start,
       gain: 1,
     });
-    if (!r.ok) alert(r.reason);
+    if (!r.ok) {
+      alert(r.reason);
+      return;
+    }
+    // 已有逐词稿的素材：为新出现登记字幕配置。同素材再次插入得到新 lineage，
+    // 默认不启用——编辑可只给其中一次加字幕。
+    const subs = store.getSnapshot().doc.subtitles;
+    if (subs && subs.words.some((w) => w.materialId === material.id)) {
+      const fresh = store.getSnapshot().doc.clips.find((c) => c.id === (r as { change: { added: Array<{ id: string }> } }).change.added[0]?.id);
+      const lineage = fresh ? fresh.lineage ?? fresh.id : null;
+      if (lineage && !subs.appearances.some((a) => a.lineage === lineage)) {
+        const defaults = subs.appearances.filter((a) => a.materialId === material.id);
+        const mode = defaults[0]?.mode ?? 'sequential';
+        store.addAppearance({ lineage, materialId: material.id, enabled: false, mode, breaks: null });
+      }
+    }
   };
 
   return (

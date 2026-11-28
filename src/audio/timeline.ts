@@ -7,12 +7,14 @@
  * - 同轨/跨轨重叠均允许，混音阶段按增益相加
  * - 每次成功变更同时产出 ClipChange，作为可逆命令的逆操作依据
  */
+import { emptySubtitles, type SubtitleDoc } from '../subtitles/types';
 import {
   Clip,
   MaterialMeta,
   TimelineDoc,
   Track,
   clipLength,
+  clipLineage,
   clipProgramRange,
   isIntSample,
   makeId,
@@ -25,6 +27,8 @@ export interface ClipChange {
   added: Clip[];
   /** 同一 id 片段的前后值 */
   updated: Array<{ before: Clip; after: Clip }>;
+  /** 字幕稿整体前后值（词/出现/人工边界随撤销重做一起走，缺省表示未变） */
+  subtitles?: { before: SubtitleDoc; after: SubtitleDoc };
   /** 轨道变更（建轨、锁轨、重命名），保证差值回放不丢轨道状态 */
   tracks: {
     added: Track[];
@@ -101,6 +105,11 @@ function commit(prev: TimelineDoc, draft: TimelineDoc): OpResult {
     if (!trackBefore.has(id)) trackAdded.push({ ...t });
   }
 
+  const subtitlesChanged =
+    JSON.stringify(prev.subtitles ?? null) !== JSON.stringify(draft.subtitles ?? null)
+      ? { before: structuredClone(prev.subtitles ?? emptySubtitles()), after: structuredClone(draft.subtitles ?? emptySubtitles()) }
+      : undefined;
+
   return {
     ok: true,
     doc: draft,
@@ -109,6 +118,7 @@ function commit(prev: TimelineDoc, draft: TimelineDoc): OpResult {
       added,
       updated,
       tracks: { added: trackAdded, removed: trackRemoved, updated: trackUpdated },
+      subtitles: subtitlesChanged,
     },
   };
 }
@@ -168,7 +178,7 @@ export function createClip(
   if (!Number.isFinite(spec.gain) || spec.gain < 0) return fail('增益必须为非负有限数');
   if (!prev.tracks.some((t) => t.id === spec.trackId)) return fail('目标轨道不存在');
   if (isLocked(prev, spec.trackId)) return fail('轨道已锁定，不能在其上新建片段');
-  const clip: Clip = { ...spec, id: makeId('clip') };
+  const clip: Clip = { ...spec, id: makeId('clip'), lineage: spec.lineage ?? makeId('lineage') };
   return commit(prev, { ...prev, clips: [...prev.clips, clip] });
 }
 
@@ -241,11 +251,13 @@ export function splitClip(prev: TimelineDoc, clipId: string, atProgramSample: nu
   const first: Clip = {
     ...clip,
     id: makeId('clip'),
+    lineage: clipLineage(clip),
     sourceEnd: splitSource,
   };
   const second: Clip = {
     ...clip,
     id: makeId('clip'),
+    lineage: clipLineage(clip),
     sourceStart: splitSource,
     start: atProgramSample,
   };
@@ -329,6 +341,7 @@ export function deleteRange(
       nextClips.push({
         ...clip,
         id: headLen > 0 ? makeId('clip') : clip.id,
+        lineage: clipLineage(clip),
         sourceStart: tailSourceStart,
         start: rangeEnd,
       });
@@ -393,6 +406,9 @@ export function invertChange(change: ClipChange): ClipChange {
       before: cloneClip(after),
       after: cloneClip(before),
     })),
+    subtitles: change.subtitles
+      ? { before: structuredClone(change.subtitles.after), after: structuredClone(change.subtitles.before) }
+      : undefined,
     tracks: {
       added: change.tracks.removed.map((t) => ({ ...t })),
       removed: change.tracks.added.map((t) => ({ ...t })),
@@ -430,11 +446,13 @@ export function applyChange(prev: TimelineDoc, change: ClipChange): TimelineDoc 
     if (!tracks.some((x) => x.id === id)) tracks.push({ ...t });
   }
 
-  return { ...prev, clips, tracks };
+  const doc: TimelineDoc = { ...prev, clips, tracks };
+  if (change.subtitles) doc.subtitles = structuredClone(change.subtitles.after);
+  return doc;
 }
 
 export function emptyDoc(programName: string): TimelineDoc {
-  return { tracks: [], clips: [], materials: [], programName };
+  return { tracks: [], clips: [], materials: [], programName, subtitles: { words: [], appearances: [] } };
 }
 
 export type { Track };

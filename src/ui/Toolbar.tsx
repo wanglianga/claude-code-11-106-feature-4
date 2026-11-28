@@ -5,10 +5,12 @@ export function Toolbar({
   store,
   onExport,
   onImportClick,
+  onOpenSubtitles,
 }: {
   store: WorkbenchStore;
   onExport: () => void;
   onImportClick: () => void;
+  onOpenSubtitles: () => void;
 }): JSX.Element {
   const snap = store.getSnapshot();
   const info = store.stepInfo;
@@ -45,6 +47,7 @@ export function Toolbar({
         <button className="primary" onClick={onExport}>
           导出 WAV（16-bit PCM）
         </button>
+        <button onClick={onOpenSubtitles}>字幕编排与校准</button>
         <button
           onClick={() => {
             if (confirm('保存并关闭当前工程？')) void store.closeProject();
